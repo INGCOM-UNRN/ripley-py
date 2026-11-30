@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import ast
+import json
 import py_compile
 import re
+import shutil
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -165,9 +168,9 @@ def analizar_complejidad(ruta: Path, max_complejidad: int = 10) -> list[dict[str
                                     sugerencia="Pasá el estado como parámetro o encapsulalo en una función o clase.",
                                 )
                             )
-        for nodo in ast.walk(arbol):
-            if isinstance(nodo, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                comp = _complejidad_funcion(nodo)
+        for fn_nodo in ast.walk(arbol):
+            if isinstance(fn_nodo, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                comp = _complejidad_funcion(fn_nodo)
                 if comp > max_complejidad:
                     hallazgos.append(
                         hallazgo(
@@ -175,9 +178,9 @@ def analizar_complejidad(ruta: Path, max_complejidad: int = 10) -> list[dict[str
                             "SPY001",
                             "funciones",
                             "advertencia",
-                            f"La función '{nodo.name}' tiene complejidad ciclomática {comp} (máximo {max_complejidad}).",
+                            f"La función '{fn_nodo.name}' tiene complejidad ciclomática {comp} (máximo {max_complejidad}).",
                             archivo=str(archivo),
-                            linea=nodo.lineno,
+                            linea=fn_nodo.lineno,
                             sugerencia="Dividí la función en auxiliares más simples y cohesivas.",
                         )
                     )
@@ -271,9 +274,82 @@ def traducir_traceback(texto: str) -> list[dict[str, Any]]:
     return []
 
 
+def analizar_ruff(ruta: Path) -> list[dict[str, Any]]:
+    """Ejecuta ruff en modo JSON (si está en PATH) y traduce hallazgos a Yutani."""
+    ruff_bin = shutil.which("ruff")
+    if not ruff_bin:
+        return []
+    proc = subprocess.run(
+        [ruff_bin, "check", "--output-format", "json", str(ruta)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if not proc.stdout.strip():
+        return []
+    try:
+        items = json.loads(proc.stdout)
+    except json.JSONDecodeError:
+        return []
+    hallazgos: list[dict[str, Any]] = []
+    for it in items:
+        loc = it.get("location") or {}
+        codigo = str(it.get("code") or "RPY001")
+        msg = str(it.get("message") or "Observación de estilo o calidad en Python.")
+        hallazgos.append(
+            hallazgo(
+                "gaff-py",
+                codigo,
+                "estilo",
+                "advertencia",
+                f"Ruff ({codigo}): {msg}",
+                archivo=it.get("filename"),
+                linea=max(1, int(loc.get("row") or 1)),
+                columna=max(1, int(loc.get("column") or 1)),
+                sugerencia="Corregí la observación indicada por ruff siguiendo PEP 8.",
+            )
+        )
+    return hallazgos
+
+
+def analizar_mypy(ruta: Path) -> list[dict[str, Any]]:
+    """Ejecuta mypy (si está en PATH) y traduce errores de tipos a Yutani."""
+    mypy_bin = shutil.which("mypy")
+    if not mypy_bin:
+        return []
+    proc = subprocess.run(
+        [mypy_bin, "--hide-error-context", "--no-color-output", "--show-column-numbers", str(ruta)],
+        capture_output=True,
+        text=True,
+        timeout=45,
+    )
+    if proc.returncode == 0:
+        return []
+    hallazgos: list[dict[str, Any]] = []
+    for ln in proc.stdout.splitlines():
+        m = re.match(r"^(.+?):(\d+):(?:(\d+):)?\s*error:\s*(.+)$", ln)
+        if m:
+            hallazgos.append(
+                hallazgo(
+                    "daedalus-py",
+                    "MPY001",
+                    "tipos",
+                    "error",
+                    f"Error de tipos: {m.group(4)}",
+                    archivo=m.group(1),
+                    linea=max(1, int(m.group(2))),
+                    columna=int(m.group(3)) if m.group(3) else None,
+                    sugerencia="Revisá las anotaciones de tipos y los valores retornados.",
+                )
+            )
+    return hallazgos
+
+
 def ejecutar_suite(ruta: Path) -> list[dict[str, Any]]:
     """Orquesta la verificación completa de ripley-py sobre archivo o carpeta."""
     hallazgos = analizar_sintaxis(ruta)
     hallazgos.extend(analizar_complejidad(ruta))
     hallazgos.extend(analizar_seguridad(ruta))
+    hallazgos.extend(analizar_ruff(ruta))
+    hallazgos.extend(analizar_mypy(ruta))
     return hallazgos
